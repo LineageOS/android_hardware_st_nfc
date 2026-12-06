@@ -332,6 +332,11 @@ void stpropnci_inform(bool dir_from_upper, const uint8_t* payload,
     (void)pthread_mutex_unlock(&reentry_lock);
     return;
   }
+  if (payloadlen > MAX_NCI_MESSAGE_LEN) {
+    LOG_E("payloadlen %d exceeds maximum length!", payloadlen);
+    (void)pthread_mutex_unlock(&reentry_lock);
+    return;
+  }
   if (stpropnci_state.passthrough_mode) {
     // just ignore
     (void)pthread_mutex_unlock(&reentry_lock);

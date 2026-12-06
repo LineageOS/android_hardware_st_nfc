@@ -32,7 +32,7 @@ using ::aidl::android::hardware::nfc::NfcConfig;
 using ::aidl::android::hardware::nfc::NfcEvent;
 using ::aidl::android::hardware::nfc::NfcStatus;
 
-static pthread_mutex_t sCallbackLock = PTHREAD_MUTEX_INITIALIZER;
+extern pthread_mutex_t sCallbackLock;
 
 // Default implementation that reports no support NFC.
 struct Nfc : public BnNfc {

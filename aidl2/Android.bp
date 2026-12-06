@@ -78,6 +78,8 @@ cc_fuzz {
         "fuzzer/NfcServiceFuzzer.cpp",
     ],
     vendor: true,
+    // Bulk-suppressed; see b/477268523 for details
+    cflags: ["-Wno-nontrivial-memcall"],
 }
 
 genrule {

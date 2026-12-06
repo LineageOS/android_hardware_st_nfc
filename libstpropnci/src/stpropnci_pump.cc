@@ -438,7 +438,20 @@ static void* message_pump_thr(void* st) {
               "CORE_RESET_NTF",
               m->payload[0], m->payload[1], m->payload[2]);
 
-          if (((m->payload[0] & NCI_MT_MASK) >> NCI_MT_SHIFT) == NCI_MT_DATA) {
+          uint8_t mt = (m->payload[0] & NCI_MT_MASK) >> NCI_MT_SHIFT;
+          if (mt == NCI_MT_CMD) {
+            stpropnci_state.pumpstate.dup_rsp_gid = m->payload[0] & NCI_GID_MASK;
+            stpropnci_state.pumpstate.dup_rsp_oid = m->payload[1] & NCI_OID_MASK;
+            stpropnci_state.pumpstate.dup_rsp_count++;
+            LOG_D(
+                "Command timed out after retry, expecting duplicate response "
+                "for gid=0x%02x, oid=0x%02x (count: %d)",
+                stpropnci_state.pumpstate.dup_rsp_gid,
+                stpropnci_state.pumpstate.dup_rsp_oid,
+                stpropnci_state.pumpstate.dup_rsp_count);
+          }
+
+          if (mt == NCI_MT_DATA) {
             // In case of DATA message, send a fake CORE_RESET_NTF.
             // Not needed in case of CMD, the core stack will take care of it.
             // Not using stpropnci_send_core_reset_ntf_recovery() here to avoid
@@ -632,16 +645,27 @@ void stpropnci_pump_got(const uint8_t* payload, uint16_t payloadlen,
   uint8_t mt = (payload[0] & NCI_MT_MASK) >> NCI_MT_SHIFT;
 
   if (mt == NCI_MT_RSP) {
+    uint8_t gid = payload[0] & NCI_GID_MASK;
+    uint8_t oid = payload[1] & NCI_OID_MASK;
     // check if we have a corresponding CMD GID/OID to ack.
     (void)pthread_mutex_lock(&stpropnci_state.pumpstate.pump_mtx);
     m = message_pop_cmd(&stpropnci_state.pumpstate.toAck,
                         &stpropnci_state.pumpstate.toAck_ctr,
-                        payload[0] & NCI_GID_MASK, payload[1] & NCI_OID_MASK);
-    (void)pthread_mutex_unlock(&stpropnci_state.pumpstate.pump_mtx);
+                        gid, oid);
     if (m != nullptr) {
+      if (m->retried) {
+        stpropnci_state.pumpstate.dup_rsp_gid = gid;
+        stpropnci_state.pumpstate.dup_rsp_oid = oid;
+        stpropnci_state.pumpstate.dup_rsp_count++;
+        LOG_D(
+            "Command was retried, expecting duplicate response for "
+            "gid=0x%02x, oid=0x%02x (count: %d)",
+            gid, oid, stpropnci_state.pumpstate.dup_rsp_count);
+      }
+      (void)pthread_mutex_unlock(&stpropnci_state.pumpstate.pump_mtx);
       if (m->rspcb != nullptr) {
         const uint8_t* p = payload;
-        uint8_t pbf, gid, oid;
+        uint8_t pbf;
         NCI_MSG_PRS_HDR0(p, mt, pbf, gid);
         NCI_MSG_PRS_HDR1(p, oid);
 
@@ -649,6 +673,29 @@ void stpropnci_pump_got(const uint8_t* payload, uint16_t payloadlen,
             (*m->rspcb)(MSG_DIR_FROM_NFCC, payload, payloadlen, mt, gid, oid);
       }
       message_pool_put(m);
+    } else {
+      if (stpropnci_state.pumpstate.dup_rsp_count > 0 &&
+          stpropnci_state.pumpstate.dup_rsp_gid == gid &&
+          stpropnci_state.pumpstate.dup_rsp_oid == oid) {
+        stpropnci_state.pumpstate.dup_rsp_count--;
+        (void)pthread_mutex_unlock(&stpropnci_state.pumpstate.pump_mtx);
+        *handled = true;
+        LOG_D(
+            "Swallowed duplicate response for retried command: gid=0x%02x, "
+            "oid=0x%02x (remaining: %d)",
+            gid, oid, stpropnci_state.pumpstate.dup_rsp_count);
+        return;
+      }
+      if (stpropnci_state.pumpstate.toAck.next != nullptr) {
+        (void)pthread_mutex_unlock(&stpropnci_state.pumpstate.pump_mtx);
+        *handled = true;
+        LOG_E(
+            "Dropping stale response gid=0x%02x, oid=0x%02x while waiting "
+            "for pending command",
+            gid, oid);
+        return;
+      }
+      (void)pthread_mutex_unlock(&stpropnci_state.pumpstate.pump_mtx);
     }
   } else if (mt == NCI_MT_NTF) {
     // Only care for CORE_CONN_CREDIT here
@@ -687,6 +734,10 @@ bool stpropnci_pump_init() {
   int ret = 0;
   pthread_condattr_t attr;
 
+  stpropnci_state.pumpstate.dup_rsp_gid = 0;
+  stpropnci_state.pumpstate.dup_rsp_oid = 0;
+  stpropnci_state.pumpstate.dup_rsp_count = 0;
+
   (void)pthread_mutex_init(&stpropnci_state.pumpstate.pump_mtx, nullptr);
   (void)pthread_mutex_init(&stpropnci_state.pumpstate.pump_pool_mtx, nullptr);
 
@@ -724,6 +775,7 @@ void stpropnci_pump_fini() {
   // Ensure we wake up the thread so it can see mustExit
   (void)pthread_mutex_lock(&stpropnci_state.pumpstate.pump_mtx);
   stpropnci_state.pumpstate.mustExit = true;
+  stpropnci_state.pumpstate.dup_rsp_count = 0;
   (void)pthread_cond_signal(&stpropnci_state.pumpstate.pump_cnd);
   (void)pthread_mutex_unlock(&stpropnci_state.pumpstate.pump_mtx);
 

@@ -25,6 +25,7 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <unistd.h>
+#include <time.h>
 
 #include "android_logmsg.h"
 #include "hal_event_logger.h"
@@ -109,12 +110,33 @@ static inline void callHalWrapperDataCallback(uint16_t data_len,
   mHalWrapperDataCallback(data_len, p_data);  // send to the stack
 }
 
-void wait_ready() {
-  pthread_mutex_lock(&mutex);
-  while (!ready_flag) {
-    pthread_cond_wait(&ready_cond, &mutex);
+int wait_ready_timeout(unsigned int timeout_ms) {
+  struct timespec ts;
+  clock_gettime(CLOCK_REALTIME, &ts);
+  STLOG_HAL_D("wait_ready_timeout: start time %ld.%09ld, timeout %d ms", ts.tv_sec, ts.tv_nsec, timeout_ms);
+  ts.tv_sec += timeout_ms / 1000;
+  ts.tv_nsec += (timeout_ms % 1000) * 1000000;
+  if (ts.tv_nsec >= 1000000000) {
+    ts.tv_sec += 1;
+    ts.tv_nsec -= 1000000000;
   }
+  STLOG_HAL_D("wait_ready_timeout: target time %ld.%09ld", ts.tv_sec, ts.tv_nsec);
+
+  pthread_mutex_lock(&mutex);
+  int rc = 0;
+  while (!ready_flag && rc == 0) {
+    rc = pthread_cond_timedwait(&ready_cond, &mutex, &ts);
+  }
+  STLOG_HAL_D("wait_ready_timeout: exited loop, rc = %d, ready_flag = %d", rc, ready_flag);
   pthread_mutex_unlock(&mutex);
+  return rc;
+}
+
+void wait_ready() {
+  int rc = wait_ready_timeout(5000); // 5 seconds default timeout
+  if (rc == ETIMEDOUT) {
+    STLOG_HAL_E("Timeout waiting for ready flag (default 5s)!");
+  }
 }
 
 void set_ready(bool ready) {
@@ -205,25 +227,49 @@ bool hal_wrapper_open(st21nfc_dev_t* dev, nfc_stack_callback_t* p_cback,
   HalEventLogger::getInstance().initialize();
   HalEventLogger::getInstance().log() << __func__ << std::endl;
   HalEventLogger::getInstance().store_timer_activity("open", 10000);
+  HalEventLogger::getInstance().store_log();
   HalSendDownstreamTimer(mHalHandle, 10000);
-  wait_ready();
+  int rc = wait_ready_timeout(2000); // 2 seconds timeout
+  STLOG_HAL_D("hal_wrapper_open: first wait_ready_timeout returned %d", rc);
+  if (rc == ETIMEDOUT) {
+    ALOGW("Timeout waiting for ready flag, attempting recovery...");
+    I2cRecovery();
+    rc = wait_ready_timeout(1000); // 1 second timeout after recovery
+    STLOG_HAL_D("hal_wrapper_open: second wait_ready_timeout returned %d", rc);
+    if (rc == ETIMEDOUT) {
+      ALOGE("Timeout again after recovery. Open failed.");
+      I2cCloseLayer();
+      return -1;
+    }
+  }
 
   return 1;
 }
 
 int hal_wrapper_close(int call_cb, int nfc_mode) {
-  STLOG_HAL_V("%s - Sending PROP_NFC_MODE_SET_CMD(%d)", __func__, nfc_mode);
+  STLOG_HAL_D("%s - Sending PROP_NFC_MODE_SET_CMD(%d)", __func__, nfc_mode);
   uint8_t propNfcModeSetCmdQb[] = {0x2f, 0x02, 0x02, 0x02, (uint8_t)nfc_mode};
+
+  if (mHalWrapperState == HAL_WRAPPER_STATE_CLOSED || mHalHandle == NULL) {
+    STLOG_HAL_D("%s - Already closed or mHalHandle is NULL", __func__);
+    mHalWrapperState = HAL_WRAPPER_STATE_CLOSED;
+    mHalHandle = NULL;
+    if (call_cb && mHalWrapperCallback) {
+      mHalWrapperCallback(HAL_NFC_CLOSE_CPLT_EVT, HAL_NFC_STATUS_OK);
+    }
+    return 1;
+  }
 
   mHalWrapperState = HAL_WRAPPER_STATE_CLOSING;
   is_st_stack = false;
   HalEventLogger::getInstance().log() << __func__ << std::endl;
-  // Send PROP_NFC_MODE_SET_CMD
   HalEventLogger::getInstance().store_timer_activity("close", 100);
-  if (!HalSendDownstreamTimer(mHalHandle, propNfcModeSetCmdQb,
-                              sizeof(propNfcModeSetCmdQb), 100)) {
+  HalEventLogger::getInstance().store_log();
+  // Send PROP_NFC_MODE_SET_CMD
+  bool send_ok = HalSendDownstreamTimer(mHalHandle, propNfcModeSetCmdQb,
+                              sizeof(propNfcModeSetCmdQb), 100);
+  if (!send_ok) {
     STLOG_HAL_E("NFC-NCI HAL: %s  HalSendDownstreamTimer failed", __func__);
-    return -1;
   }
   // Let the CLF receive and process this
   usleep(50000);
@@ -231,9 +277,14 @@ int hal_wrapper_close(int call_cb, int nfc_mode) {
   stpropnci_deinit();
 
   I2cCloseLayer();
-  if (call_cb) mHalWrapperCallback(HAL_NFC_CLOSE_CPLT_EVT, HAL_NFC_STATUS_OK);
+  mHalHandle = NULL;
+  mHalWrapperState = HAL_WRAPPER_STATE_CLOSED;
+  if (call_cb && mHalWrapperCallback) {
+    mHalWrapperCallback(HAL_NFC_CLOSE_CPLT_EVT,
+                        send_ok ? HAL_NFC_STATUS_OK : HAL_NFC_STATUS_FAILED);
+  }
 
-  return 1;
+  return send_ok ? 1 : -1;
 }
 
 void hal_wrapper_send_core_config_prop() {
@@ -287,13 +338,20 @@ void hal_wrapper_factoryReset() {
 }
 
 void hal_wrapper_set_observer_mode(uint8_t enable, bool per_tech_cmd) {
+  HalEventLogger::getInstance().log()
+      << __func__ << " enable:" << enable << " per_tech_cmd:" << per_tech_cmd
+      << std::endl;
   mObserverMode = enable;
   mObserverRsp = true;
   mPerTechCmdRsp = per_tech_cmd;
   mObserveModeSuspended = false;
   mObserveModeSuspendPendingNotifyPollingLoop = false;
 }
-void hal_wrapper_get_observer_mode() { mObserverRsp = true; }
+void hal_wrapper_get_observer_mode() {
+  mObserverRsp = true;
+  HalEventLogger::getInstance().log()
+      << __func__ << " mObserverRsp :" << mObserverRsp << std::endl;
+}
 
 void hal_wrapper_update_complete() {
   STLOG_HAL_V("%s ", __func__);
@@ -342,15 +400,18 @@ void halWrapperDataCallback(uint16_t data_len, uint8_t* p_data) {
           STLOG_HAL_V("%s --- CLF mode is LOADER ---", __func__);
 
           if (mRetryFwDwl == 0) {
-            STLOG_HAL_W(
+            STLOG_HAL_E(
                 "%s - Reached maximum nb of retries, FW update failed, exiting",
                 __func__);
+            HalEventLogger::getInstance().log()
+                << __func__ << " Reached maximum nb of retries, FW update failed, exiting " << std::endl;
             mHalWrapperCallback(HAL_NFC_OPEN_CPLT_EVT, HAL_NFC_STATUS_FAILED);
             I2cCloseLayer();
           } else {
             mHalWrapperState = HAL_WRAPPER_STATE_UPDATE;
             if (((p_data[3] == 0x01) && (p_data[8] == HW_ST54L)) ||
-                ((p_data[2] == 0x41) && (p_data[3] == 0xA2))) {  // ST54L
+                ((p_data[3] == 0x01) && (p_data[8] == HW_ST54M)) ||
+                ((p_data[2] == 0x41) && (p_data[3] == 0xA2))) {
               FwUpdateHandler(mHalHandle, data_len, p_data);
             } else {
               STLOG_HAL_V("%s - Send APDU_GET_ATR_CMD", __func__);
@@ -711,9 +772,10 @@ static void halWrapperCallback(uint8_t event,
   switch (mHalWrapperState) {
     case HAL_WRAPPER_STATE_CLOSING:
       if (event == HAL_WRAPPER_TIMEOUT_EVT) {
-        STLOG_HAL_D("NFC-NCI HAL: %s  Timeout. Close anyway", __func__);
+        STLOG_HAL_W("NFC-NCI HAL: %s  Timeout. Close anyway", __func__);
         HalSendDownstreamStopTimer(mHalHandle);
         hal_fd_close();
+        hal_wrapper_store_timeout_log();
         mHalWrapperState = HAL_WRAPPER_STATE_CLOSED;
         return;
       }
@@ -787,10 +849,15 @@ static void halWrapperCallback(uint8_t event,
       if (event == HAL_WRAPPER_TIMEOUT_EVT) {
         STLOG_HAL_E("%s - Timer when sending conf parameters, retry", __func__);
         hal_wrapper_store_timeout_log();
-        abort();  // TODO: fix it when we have a better recovery method.
         HalSendDownstreamStopTimer(mHalHandle);
-        resetHandlerState();
-        I2cResetPulse();
+        p_data[0] = 0x60;
+        p_data[1] = 0x00;
+        p_data[2] = 0x03;
+        p_data[3] = 0xB0;
+        p_data[4] = 0x00;
+        p_data[5] = 0x00;
+        data_len = 0x6;
+        mHalWrapperDataCallback(data_len, p_data);
         mHalWrapperState = HAL_WRAPPER_STATE_OPEN;
       }
       break;
@@ -892,7 +959,7 @@ static void halWrapperCallback(uint8_t event,
         p_data[0] = 0x60;
         p_data[1] = 0x00;
         p_data[2] = 0x03;
-        p_data[3] = 0xBA;
+        p_data[3] = 0xB1;
         p_data[4] = 0x00;
         p_data[5] = 0x00;
         data_len = 0x6;

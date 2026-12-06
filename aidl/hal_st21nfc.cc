@@ -59,7 +59,6 @@ uint8_t hal_is_closed = 1;
 pthread_mutex_t hal_mtx = PTHREAD_MUTEX_INITIALIZER;
 st21nfc_dev_t dev;
 int nfc_mode = 0;
-uint8_t nci_cmd[256];
 
 /*
  * NCI HAL method implementations. These must be overridden
@@ -318,6 +317,7 @@ int StNfc_hal_open(nfc_stack_callback_t* p_cback,
 
 int StNfc_hal_write(uint16_t data_len, const uint8_t* p_data) {
   STLOG_HAL_D("HAL st21nfc: %s", __func__);
+  uint8_t nci_cmd[265];
 
   uint8_t NCI_ANDROID_PASSIVE_OBSERVER_PREFIX[] = {0x2f, 0x0c, 0x02, 0x02};
   uint8_t NCI_ANDROID_PASSIVE_OBSERVER_PER_TECH_PREFIX[] = {0x2f, 0x0c, 0x02,
@@ -346,6 +346,14 @@ int StNfc_hal_write(uint16_t data_len, const uint8_t* p_data) {
     return ret;
   }
 
+  if (data_len > 260) {
+    STLOG_HAL_E("HAL st21nfc %s  data_len:%d too large", __func__, data_len);
+    (void)pthread_mutex_unlock(&hal_mtx);
+    return 0;
+  }
+
+  HALHANDLE hHAL = dev.hHAL;
+
   if (data_len == 4 &&
       !memcmp(p_data, NCI_QUERY_ANDROID_PASSIVE_OBSERVER_PREFIX,
               sizeof(NCI_QUERY_ANDROID_PASSIVE_OBSERVER_PREFIX))) {
@@ -354,9 +362,10 @@ int StNfc_hal_write(uint16_t data_len, const uint8_t* p_data) {
       mGetObserve = RF_GET_LISTEN_OBSERVE_MODE_STATE;
       mGetObserve_size = 3;
     }
-    if (!HalSendDownstream(dev.hHAL, mGetObserve, mGetObserve_size)) {
+    (void)pthread_mutex_unlock(&hal_mtx);
+    if (!hHAL) return 0;
+    if (!HalSendDownstream(hHAL, mGetObserve, mGetObserve_size)) {
       STLOG_HAL_E("HAL st21nfc %s  SendDownstream failed", __func__);
-      (void)pthread_mutex_unlock(&hal_mtx);
       return 0;
     }
   }
@@ -377,9 +386,10 @@ int StNfc_hal_write(uint16_t data_len, const uint8_t* p_data) {
       hal_wrapper_set_observer_mode(p_data[4], false);
     }
 
-    if (!HalSendDownstream(dev.hHAL, mSetObserve, mSetObserve_size)) {
+    (void)pthread_mutex_unlock(&hal_mtx);
+    if (!hHAL) return 0;
+    if (!HalSendDownstream(hHAL, mSetObserve, mSetObserve_size)) {
       STLOG_HAL_E("HAL st21nfc %s  SendDownstream failed", __func__);
-      (void)pthread_mutex_unlock(&hal_mtx);
       return 0;
     }
   } else if (data_len == 5 &&
@@ -392,9 +402,10 @@ int StNfc_hal_write(uint16_t data_len, const uint8_t* p_data) {
     }
     mSetObserve[3] = mTechObserved;
     hal_wrapper_set_observer_mode(mTechObserved, true);
-    if (!HalSendDownstream(dev.hHAL, mSetObserve, mSetObserve_size)) {
+    (void)pthread_mutex_unlock(&hal_mtx);
+    if (!hHAL) return 0;
+    if (!HalSendDownstream(hHAL, mSetObserve, mSetObserve_size)) {
       STLOG_HAL_E("HAL st21nfc %s  SendDownstream failed", __func__);
-      (void)pthread_mutex_unlock(&hal_mtx);
       return 0;
     }
   } else if (data_len >= 4 &&
@@ -433,7 +444,7 @@ int StNfc_hal_write(uint16_t data_len, const uint8_t* p_data) {
         prefix_match = true;
       }
 
-      nci_cmd[ll_index++] = p_data[index++];
+      nci_cmd[ll_index++] = (p_data[index++] | 0x08);
       nci_cmd[ll_index++] =
           (!prefix_match) ? p_data[index++] + 4 : p_data[index++];
       nci_cmd[ll_index++] = p_data[index++];
@@ -471,9 +482,10 @@ int StNfc_hal_write(uint16_t data_len, const uint8_t* p_data) {
     nci_length = ll_index;
     nci_cmd[2] = ll_index - 3;
 
-    if (!HalSendDownstream(dev.hHAL, nci_cmd, nci_length)) {
+    (void)pthread_mutex_unlock(&hal_mtx);
+    if (!hHAL) return 0;
+    if (!HalSendDownstream(hHAL, nci_cmd, nci_length)) {
       STLOG_HAL_E("HAL st21nfc %s  SendDownstream failed", __func__);
-      (void)pthread_mutex_unlock(&hal_mtx);
       return 0;
     }
   } else if (data_len >= 4 &&
@@ -485,11 +497,7 @@ int StNfc_hal_write(uint16_t data_len, const uint8_t* p_data) {
       (void)pthread_mutex_unlock(&hal_mtx);
       return 0;
     }
-    if (data_len > 260) {
-      STLOG_HAL_E("HAL st21nfc %s  data_len:%d", __func__, data_len);
-    } else {
-      memcpy(nci_cmd + 3, p_data + 4, data_len - 4);
-    }
+    memcpy(nci_cmd + 3, p_data + 4, data_len - 4);
     nci_cmd[0] = 0x2f;
     nci_cmd[1] = 0x1d;
     if (p_data[2] == 0x2 && p_data[4] == 0x0) {
@@ -507,17 +515,20 @@ int StNfc_hal_write(uint16_t data_len, const uint8_t* p_data) {
 
       nci_cmd[2] = p_data[2] + 1;
     }
-    if (!HalSendDownstream(dev.hHAL, nci_cmd, nci_cmd[2] + 3)) {
+    (void)pthread_mutex_unlock(&hal_mtx);
+    if (!hHAL) return 0;
+    if (!HalSendDownstream(hHAL, nci_cmd, nci_cmd[2] + 3)) {
       STLOG_HAL_E("HAL st21nfc %s  SendDownstream failed", __func__);
-      (void)pthread_mutex_unlock(&hal_mtx);
       return 0;
     }
-  } else if (!HalSendDownstream(dev.hHAL, p_data, data_len)) {
-    STLOG_HAL_E("HAL st21nfc %s  SendDownstream failed", __func__);
+  } else {
     (void)pthread_mutex_unlock(&hal_mtx);
-    return 0;
+    if (!hHAL) return 0;
+    if (!HalSendDownstream(hHAL, p_data, data_len)) {
+      STLOG_HAL_E("HAL st21nfc %s  SendDownstream failed", __func__);
+      return 0;
+    }
   }
-  (void)pthread_mutex_unlock(&hal_mtx);
 
   return ret;
 }
@@ -526,6 +537,10 @@ int StNfc_hal_core_initialized() {
   STLOG_HAL_D("HAL st21nfc: %s", __func__);
 
   (void)pthread_mutex_lock(&hal_mtx);
+  if (hal_is_closed) {
+    (void)pthread_mutex_unlock(&hal_mtx);
+    return 1;
+  }
   hal_wrapper_send_config();
   (void)pthread_mutex_unlock(&hal_mtx);
 
@@ -549,17 +564,19 @@ int StNfc_hal_close(int nfc_mode_value) {
     (void)pthread_mutex_unlock(&hal_mtx);
     return 1;
   }
-  if (hal_wrapper_close(1, nfc_mode_value) == -1) {
-    hal_is_closed = 1;
-    (void)pthread_mutex_unlock(&hal_mtx);
-    return 1;
-  }
+  int close_status = hal_wrapper_close(1, nfc_mode_value);
   hal_is_closed = 1;
+  dev.hHAL = nullptr;
   (void)pthread_mutex_unlock(&hal_mtx);
 
   deInitializeHalLog();
 
-  if (async_callback_thread_end() != 0) {
+  int thread_end_status = async_callback_thread_end();
+
+  if (close_status == -1) {
+    return 1;
+  }
+  if (thread_end_status != 0) {
     STLOG_HAL_E("HAL st21nfc: %s async_callback_thread_end failed", __func__);
     return -1;  // We are doomed, stop it here, NOW !
   }
@@ -743,14 +760,14 @@ uint16_t iso14443_crc(const uint8_t* data, size_t szLen, int type) {
   } else {
     tempCrc = (unsigned short)CRC_PRESET_B;
   }
-  do {
+  while (szLen--) {
     uint8_t bt;
     bt = *data++;
     bt = (bt ^ (uint8_t)(tempCrc & 0x00FF));
     bt = (bt ^ (bt << 4));
     tempCrc = (tempCrc >> 8) ^ ((uint32_t)bt << 8) ^ ((uint32_t)bt << 3) ^
               ((uint32_t)bt >> 4);
-  } while (--szLen);
+  }
 
   return tempCrc;
 }

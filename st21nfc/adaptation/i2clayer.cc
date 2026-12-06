@@ -224,11 +224,15 @@ static void* I2cWorkerThread(void* arg) {
             STLOG_HAL_E(
                 "! received bigger data than expected!! Data not transmitted "
                 "to NFCC \n");
-            size_t bytes_read = 1;
+            ssize_t bytes_read = 1;
             // Read all the data to empty but do not use it as not expected
             while ((bytes_read > 0) && (length > 0)) {
               bytes_read = read(cmdPipe[0], buffer, MAX_BUFFER_SIZE);
-              length = length - bytes_read;
+              if (bytes_read > 0) {
+                length = length - bytes_read;
+              } else {
+                break;
+              }
             }
           }
         } break;

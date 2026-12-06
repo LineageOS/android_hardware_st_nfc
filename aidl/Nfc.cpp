@@ -36,6 +36,7 @@ AIBinder_DeathRecipient* clientDeathRecipient = nullptr;
 pthread_mutex_t mLockOpenClose = PTHREAD_MUTEX_INITIALIZER;
 uint64_t mOpenCount = 0;
 stHalCookie mHalCookie;
+pthread_mutex_t sCallbackLock = PTHREAD_MUTEX_INITIALIZER;
 
 void OnDeath(void* cookie) {
   pthread_mutex_lock(&mLockOpenClose);
@@ -43,13 +44,20 @@ void OnDeath(void* cookie) {
   LOG(INFO) << __func__ << "cookie : " << mCookie->mOpenCount
             << " mOpenCount : " << mOpenCount;
   if (mCookie->mOpenCount == mOpenCount) {
+    bool isDead = false;
+    pthread_mutex_lock(&sCallbackLock);
     if (Nfc::mCallback != nullptr &&
         !AIBinder_isAlive(Nfc::mCallback->asBinder().get())) {
+      isDead = true;
+    }
+    pthread_mutex_unlock(&sCallbackLock);
+    if (isDead) {
       LOG(WARNING) << __func__ << " Nfc service has died";
       HalEventLogger::getInstance().log()
           << __func__ << " Nfc service has died" << std::endl;
       pthread_mutex_unlock(&mLockOpenClose);
       mCookie->nfc->close(NfcCloseType::DISABLE);
+      return;
     }
   }
   pthread_mutex_unlock(&mLockOpenClose);
@@ -65,7 +73,9 @@ void OnDeath(void* cookie) {
   } else {
     pthread_mutex_lock(&mLockOpenClose);
     mOpenCount++;
+    pthread_mutex_lock(&sCallbackLock);
     Nfc::mCallback = clientCallback;
+    pthread_mutex_unlock(&sCallbackLock);
     mHalCookie.mOpenCount = mOpenCount;
     mHalCookie.nfc = this;
 
@@ -89,11 +99,14 @@ void OnDeath(void* cookie) {
 
 ::ndk::ScopedAStatus Nfc::close(NfcCloseType type) {
   LOG(INFO) << "close";
+  pthread_mutex_lock(&sCallbackLock);
   if (Nfc::mCallback == nullptr) {
+    pthread_mutex_unlock(&sCallbackLock);
     LOG(ERROR) << __func__ << "mCallback null";
     return ndk::ScopedAStatus::fromServiceSpecificError(
         static_cast<int32_t>(NfcStatus::FAILED));
   }
+  pthread_mutex_unlock(&sCallbackLock);
   pthread_mutex_lock(&mLockOpenClose);
   int ret = 0;
   if (type == NfcCloseType::HOST_SWITCHED_OFF) {
@@ -101,7 +114,9 @@ void OnDeath(void* cookie) {
   } else {
     ret = StNfc_hal_close(NFC_MODE_OFF);
   }
+  pthread_mutex_lock(&sCallbackLock);
   Nfc::mCallback = nullptr;
+  pthread_mutex_unlock(&sCallbackLock);
   AIBinder_DeathRecipient_delete(clientDeathRecipient);
   clientDeathRecipient = nullptr;
   pthread_mutex_unlock(&mLockOpenClose);
@@ -112,11 +127,14 @@ void OnDeath(void* cookie) {
 
 ::ndk::ScopedAStatus Nfc::coreInitialized() {
   LOG(INFO) << "coreInitialized";
+  pthread_mutex_lock(&sCallbackLock);
   if (Nfc::mCallback == nullptr) {
+    pthread_mutex_unlock(&sCallbackLock);
     LOG(ERROR) << __func__ << "mCallback null";
     return ndk::ScopedAStatus::fromServiceSpecificError(
         static_cast<int32_t>(NfcStatus::FAILED));
   }
+  pthread_mutex_unlock(&sCallbackLock);
   int ret = StNfc_hal_core_initialized();
 
   return ret == 0 ? ndk::ScopedAStatus::ok()
@@ -141,22 +159,28 @@ void OnDeath(void* cookie) {
 
 ::ndk::ScopedAStatus Nfc::powerCycle() {
   LOG(INFO) << "powerCycle";
+  pthread_mutex_lock(&sCallbackLock);
   if (Nfc::mCallback == nullptr) {
+    pthread_mutex_unlock(&sCallbackLock);
     LOG(ERROR) << __func__ << "mCallback null";
     return ndk::ScopedAStatus::fromServiceSpecificError(
         static_cast<int32_t>(NfcStatus::FAILED));
   }
+  pthread_mutex_unlock(&sCallbackLock);
   return StNfc_hal_power_cycle() ? ndk::ScopedAStatus::fromServiceSpecificError(
                                        static_cast<int32_t>(NfcStatus::FAILED))
                                  : ndk::ScopedAStatus::ok();
 }
 
 ::ndk::ScopedAStatus Nfc::preDiscover() {
+  pthread_mutex_lock(&sCallbackLock);
   if (Nfc::mCallback == nullptr) {
+    pthread_mutex_unlock(&sCallbackLock);
     LOG(ERROR) << __func__ << "mCallback null";
     return ndk::ScopedAStatus::fromServiceSpecificError(
         static_cast<int32_t>(NfcStatus::FAILED));
   }
+  pthread_mutex_unlock(&sCallbackLock);
   return StNfc_hal_pre_discover()
              ? ndk::ScopedAStatus::fromServiceSpecificError(
                    static_cast<int32_t>(NfcStatus::FAILED))
@@ -165,11 +189,14 @@ void OnDeath(void* cookie) {
 
 ::ndk::ScopedAStatus Nfc::write(const std::vector<uint8_t>& data,
                                 int32_t* _aidl_return) {
+  pthread_mutex_lock(&sCallbackLock);
   if (Nfc::mCallback == nullptr) {
+    pthread_mutex_unlock(&sCallbackLock);
     LOG(ERROR) << __func__ << "mCallback null";
     return ndk::ScopedAStatus::fromServiceSpecificError(
         static_cast<int32_t>(NfcStatus::FAILED));
   }
+  pthread_mutex_unlock(&sCallbackLock);
   *_aidl_return = StNfc_hal_write(data.size(), &data[0]);
   return ndk::ScopedAStatus::ok();
 }

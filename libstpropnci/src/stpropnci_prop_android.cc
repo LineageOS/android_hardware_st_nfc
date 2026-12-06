@@ -112,6 +112,10 @@ bool stpropnci_process_prop_android(bool inform_only, bool dir_from_upper,
 
   switch (mt) {
     case NCI_MT_CMD:
+      if (dir_from_upper != MSG_DIR_FROM_STACK) {
+        LOG_E(" Unexpected CMD coming from NFCC");
+        return false;
+      }
       switch (payload[3]) {
         case NCI_ANDROID_GET_CAPS:
 
@@ -245,7 +249,30 @@ bool stpropnci_process_prop_android(bool inform_only, bool dir_from_upper,
 #ifdef NCI_ANDROID_SET_UID_AND_SAK
         // This command is not yet in AOSP 25Q2
         case NCI_ANDROID_SET_UID_AND_SAK:
+          if (payloadlen < 7 || payload[6] > sizeof(stpropnci_state.uid) ||
+              payloadlen < 10 + payload[6]) {
+            LOG_E("Invalid NCI_ANDROID_SET_UID_AND_SAK payload");
+            stpropnci_build_prop_status_rsp(
+                stpropnci_state.tmpbuff, stpropnci_state.tmpbufflen,
+                NCI_MSG_PROP_ANDROID,
+                NCI_ANDROID_SET_UID_AND_SAK, NCI_STATUS_MESSAGE_CORRUPTED);
+            handled =
+                stpropnci_pump_post(MSG_DIR_TO_STACK, stpropnci_state.tmpbuff,
+                                    *stpropnci_state.tmpbufflen, nullptr);
+            break;
+          }
           // Store parameters UID and SAK
+          if (payload[6] > sizeof(stpropnci_state.uid)) {
+            LOG_E("UID length too long: %d", payload[6]);
+            stpropnci_build_prop_status_rsp(
+                stpropnci_state.tmpbuff, stpropnci_state.tmpbufflen,
+                NCI_MSG_PROP_ANDROID, NCI_ANDROID_SET_UID_AND_SAK,
+                NCI_STATUS_MESSAGE_CORRUPTED);
+            handled =
+                stpropnci_pump_post(MSG_DIR_TO_STACK, stpropnci_state.tmpbuff,
+                                    *stpropnci_state.tmpbufflen, nullptr);
+            break;
+          }
           stpropnci_state.uid_length = payload[6];
           memcpy(stpropnci_state.uid, payload + 7, payload[6]);
           stpropnci_state.sak = payload[9 + payload[6]];
@@ -709,6 +736,7 @@ static bool stpropnci_cb_generate_polling_loop_frame(bool dir_from_upper,
   while (1) {
     uint8_t T;
     bool process = false;
+    bool stop_processing = false;
 
     // Check there is a full TLV
     if (current_tlv_pos + 1 > payloadlen) break;
@@ -785,6 +813,10 @@ static bool stpropnci_cb_generate_polling_loop_frame(bool dir_from_upper,
       switch (T) {
         case FWLOG_T_fieldOn:
         case FWLOG_T_fieldOff:
+          if ((MAX_NCI_MESSAGE_LEN - (pp - buf)) < 9) {
+            stop_processing = true;
+            break;
+          }
           // fill this TLV
           UINT8_TO_STREAM(pp, TAG_FIELD_CHANGE);
           UINT8_TO_STREAM(pp, flag);
@@ -940,6 +972,11 @@ static bool stpropnci_cb_generate_polling_loop_frame(bool dir_from_upper,
           }
 
           // Now prepare the TLV
+          size_t required = 8 + (availlen > 0 ? availlen : 0);
+          if (MAX_NCI_MESSAGE_LEN - (pp - buf) < required) {
+            stop_processing = true;
+            break;
+          }
           UINT8_TO_STREAM(pp, type);
           UINT8_TO_STREAM(pp, flag);
           UINT8_TO_STREAM(pp, 5 + availlen);
@@ -954,6 +991,7 @@ static bool stpropnci_cb_generate_polling_loop_frame(bool dir_from_upper,
           break;
       }
 
+      if (stop_processing) break;
       // Mark the TLV added in PF
       conv_tlv++;
     }
@@ -1181,7 +1219,7 @@ static bool stpropnci_build_set_exit_frame_cmd(uint8_t *buf, uint16_t *buflen,
     }
 
     // if needed to remap the technologies, we could do it here
-    UINT8_TO_STREAM(pp, qual);                        // qualifier
+    UINT8_TO_STREAM(pp, qual | 0x08);                 // qualifier
     UINT8_TO_STREAM(pp, vallen + (has_crc ? 4 : 0));  // len
     if (!has_crc) {
       pVal = pp + 1;
@@ -1338,11 +1376,11 @@ static bool stpropnci_build_set_custom_polling_cmd(uint8_t *buf,
     UINT8_TO_STREAM(pp, 0x20);  // position 1, no response, type A std
 
     motiflen = *in++ - 1;  // size of the annotation from JNI
-    if (motiflen >= 14) {
+    if (motiflen >= 15) {
       LOG_D(
           "NCI_ANDROID_SET_TECH_A_POLLING_LOOP_ANNOTATION truncated "
           "to fit the CRC");
-      motiflen = 13;
+      motiflen = 14;
     }
     UINT8_TO_STREAM(
         pp,
@@ -1434,31 +1472,35 @@ static bool stpropnci_cb_observe_mode_suspend(bool dir_from_upper,
   NCI_MSG_BLD_HDR1(pp, NCI_MSG_PROP_ANDROID);
   paylen = pp++;
   if (oid == ST_NCI_MSG_PROP_RF_OBSERVE_MODE_SUSPENDED) {
+    if (payloadlen < 5 || payloadlen < 5 + payload[4]) {
+      LOG_E("Invalid payload length");
+      return true;
+    }
+    uint8_t motiflen = (payload[4] > 2) ? (payload[4] - 2) : payload[4];
+    if (motiflen > (MAX_NCI_MESSAGE_LEN - 6)) {
+      motiflen = MAX_NCI_MESSAGE_LEN - 6;
+    }
+
     UINT8_TO_STREAM(pp, NCI_ANDROID_PASSIVE_OBSERVER_SUSPENDED_NTF);
     UINT8_TO_STREAM(pp, payload[3]);
     if (payload[4] > 2) {
       // skip CRC
       UINT8_TO_STREAM(pp, payload[4] - 2);
-      ARRAY_TO_STREAM(pp, payload + 5, payloadlen - 7);
     } else {
       UINT8_TO_STREAM(pp, payload[4]);
-      ARRAY_TO_STREAM(pp, payload + 5, payloadlen - 5);
     }
+    ARRAY_TO_STREAM(pp, payload + 5, motiflen);
 
     // Store values
     if ((payload[3] & 0x80) == 0x00) {
       // Store type
       stpropnci_state.observe_matching_exit_frame_type = payload[3] & 0x07;
-      if (payload[4] > 2) {
-        // skip CRC
-        stpropnci_state.observe_matching_exit_frame_len = payload[4] - 2;
-        memcpy(stpropnci_state.observe_matching_exit_frame, payload + 5,
-               payloadlen - 7);
-      } else {
-        stpropnci_state.observe_matching_exit_frame_len = payload[4];
-        memcpy(stpropnci_state.observe_matching_exit_frame, payload + 5,
-               payloadlen - 5);
+      stpropnci_state.observe_matching_exit_frame_len = motiflen;
+      if (motiflen > sizeof(stpropnci_state.observe_matching_exit_frame)) {
+        motiflen = sizeof(stpropnci_state.observe_matching_exit_frame);
       }
+      memcpy(stpropnci_state.observe_matching_exit_frame, payload + 5,
+             motiflen);
     } else {
       //specifics cases
       stpropnci_state.observe_mode_suspended = true;
@@ -1557,6 +1599,11 @@ static bool stpropnci_process_uid_and_sak_steps(bool dir_from_upper,
   uint8_t *pp = buf, *paylen;
 
   stpropnci_tmpbuff_reset();
+  if (payloadlen < 4) {
+    LOG_E("PROP response payload too short: %d", payloadlen);
+    stpropnci_prop_uid_and_sak_send_rsp(NCI_STATUS_FAILED);
+    return true;
+  }
   // Check status code of last response
   if (payload[3] != NCI_STATUS_OK) {
     stpropnci_prop_uid_and_sak_send_rsp(payload[3]);
@@ -1565,10 +1612,22 @@ static bool stpropnci_process_uid_and_sak_steps(bool dir_from_upper,
   if (stpropnci_state.uid_and_sak_state ==
       stpropnci_state::UID_N_SAK_GET_CONFIG) {
     LOG_D("Received PROP_GET_CONFIG_RSP");
+    if (payloadlen < 7 || payload[6] < 72 + stpropnci_state.uid_length ||
+        payloadlen < 7 + payload[6]) {
+      LOG_E("Invalid PROP_GET_CONFIG_RSP payload");
+      stpropnci_prop_uid_and_sak_send_rsp(NCI_STATUS_FAILED);
+      return true;
+    }
     // Got RSP to PROP_GET_CONFIG, modify values and call PROP_SET_CONFIG
     stpropnci_state.uid_and_sak_state = stpropnci_state::UID_N_SAK_SET_CONFIG;
 
-    uint8_t ndef_ncfee_config[payload[6]];
+    if (payload[6] < 72 + stpropnci_state.uid_length) {
+      LOG_E("Payload length too small: %d", payload[6]);
+      stpropnci_prop_uid_and_sak_send_rsp(NCI_STATUS_FAILED);
+      return true;
+    }
+
+    uint8_t ndef_ncfee_config[256];
     memcpy(ndef_ncfee_config, payload + 7, payload[6]);
     ndef_ncfee_config[20] = stpropnci_state.uid_length;
     ndef_ncfee_config[26] = stpropnci_state.sak;

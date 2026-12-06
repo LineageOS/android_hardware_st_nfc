@@ -13,6 +13,7 @@ package {
 cc_library_headers {
     name: "libstnfc-nci-headers-vendor",
     vendor_available: true,
+    host_supported: true,
     export_include_dirs: [
         "libstnfc-nci-headers/src/nfa/include",
         "libstnfc-nci-headers/src/nfc/include",
@@ -27,6 +28,7 @@ cc_library_headers {
 cc_library_static {
     name: "libstpropnci-vendor",
     vendor_available: true,
+    host_supported: true,
     local_include_dirs: [
         "include",
         "src",
@@ -69,4 +71,36 @@ cc_library_static {
             cflags: ["-DSTPROPNCI_VENDOR"],
         },
     },
+}
+
+cc_test {
+    name: "libstpropnci-vendor-tests",
+    vendor_available: true,
+    host_supported: true,
+    srcs: [
+        "tests/stpropnci_test.cc",
+    ],
+    local_include_dirs: [
+        "include",
+        "src",
+    ],
+    header_libs: [
+        "libstnfc-nci-headers-vendor",
+    ],
+    static_libs: [
+        "libstpropnci-vendor",
+        "libgmock",
+        "libgtest",
+    ],
+    shared_libs: [
+        "libcutils",
+        "liblog",
+        "libbase",
+        "libxml2",
+    ],
+    cflags: [
+        "-DSTPROPNCI_VENDOR",
+        "-DST21NFC",
+    ],
+    test_suites: ["device-tests"],
 }

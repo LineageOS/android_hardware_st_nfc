@@ -360,6 +360,24 @@ bool stpropnci_process_prop_st(bool inform_only, bool dir_from_upper,
                   stpropnci_prop_st_cb_get_custom_polling_rsp);
               break;
 
+
+            case ST_PROP_DISCARD_FW_LOGS:
+              stpropnci_state.discard_fw_logs =
+                  ((payload[4] & 0xFF) == 0x01 ? true : false);
+
+              NCI_MSG_BLD_HDR0(pp, NCI_MT_RSP, NCI_GID_PROP);
+              NCI_MSG_BLD_HDR1(pp, ST_PROP_NCI_OID);
+              paylen = pp++;
+              UINT8_TO_STREAM(pp, ST_PROP_DISCARD_FW_LOGS);
+              UINT8_TO_STREAM(pp, NCI_STATUS_OK);
+              *paylen = pp - (paylen + 1);
+              *buflen = pp - buf;
+              // send it back
+              handled =
+                  stpropnci_pump_post(MSG_DIR_TO_STACK, stpropnci_state.tmpbuff,
+                                      *stpropnci_state.tmpbufflen, nullptr);
+              break;
+
             default:
               LOG_I("ST OID(1) suboid %02hhx not supported", payload[3]);
               stpropnci_build_prop_status_rsp(
@@ -461,6 +479,10 @@ bool stpropnci_process_prop_st(bool inform_only, bool dir_from_upper,
           break;
 
         case ST_NCI_MSG_PROP_RF_OBSERVE_MODE_SUSPENDED:
+          if (payloadlen < 5 || payloadlen < 5 + payload[4]) {
+            LOG_E("Invalid payload length");
+            break;
+          }
           stpropnci_state.observe_mode_suspended = true;
           // send NCI_ANDROID_PASSIVE_OBSERVER_SUSPENDED_NTF
           NCI_MSG_BLD_HDR0(pp, NCI_MT_NTF, NCI_GID_PROP);
@@ -473,7 +495,11 @@ bool stpropnci_process_prop_st(bool inform_only, bool dir_from_upper,
             const uint8_t* in = payload + 3;
             uint8_t motiflen;
             UINT8_TO_STREAM(pp, *in++);  // type byte
-            motiflen = *in++ - 2;
+            motiflen = (*in > 2) ? (*in - 2) : *in;
+            in++;
+            if (motiflen > (MAX_NCI_MESSAGE_LEN - 6)) {
+              motiflen = MAX_NCI_MESSAGE_LEN - 6;
+            }
             UINT8_TO_STREAM(pp, motiflen);      // length byte
             ARRAY_TO_STREAM(pp, in, motiflen);  // matching motif except the CRC
           }
@@ -508,10 +534,11 @@ bool stpropnci_process_prop_st(bool inform_only, bool dir_from_upper,
             case ST_NCI_PROP_LOG:
               // Parse FW NTF
               parse_fw_ntf(payload, payloadlen);
-
-              // We have no further processing at the moment.
-              // we may add more workarounds here later.
-              handled = true;
+              if (stpropnci_state.discard_fw_logs) {
+                handled = true;
+              } else {
+                handled = false;
+              }
               break;
 
             default:
@@ -627,8 +654,8 @@ static bool stpropnci_prop_st_cb_apdu_gate_atr(const uint8_t* payload,
 
   stpropnci_tmpbuff_reset();
 
-  if (payload[1] == 0x80) {
-    while (level != 3)  // BWI is 4MSB of TB3
+  if (payloadlen >= 2 && payload[1] == 0x80) {
+    while (level != 3 && bwi_idx < payloadlen)  // BWI is 4MSB of TB3
     {
       nb_bit_set = 0;
       for (int i = 0; i < 4; i++)  // Check bitmap (T0 or TDi)
@@ -649,7 +676,7 @@ static bool stpropnci_prop_st_cb_apdu_gate_atr(const uint8_t* payload,
       bwi_idx += nb_bit_set;
     }
 
-    if (level == 3)  // Level 3 reached
+    if (level == 3 && bwi_idx < payloadlen)  // Level 3 reached
     {
       nb_bit_set = 0;
       // Check if TA3 is here, is so, go next byte
@@ -660,12 +687,14 @@ static bool stpropnci_prop_st_cb_apdu_gate_atr(const uint8_t* payload,
       if (payload[bwi_idx] & 0x20) {
         nb_bit_set++;
         bwi_idx += nb_bit_set;
-        bwi = (payload[bwi_idx] & 0xF0) >> 4;
-        stpropnci_state.tx_waiting_time = (0x1 << bwi) * 100;  // in ms
-        stpropnci_state.tx_waiting_time =
-            (stpropnci_state.tx_waiting_time * 10) /
-            3;  // eSE clock may run at 30%
-        LOG_I(" APDU gate waiting time=%d", stpropnci_state.tx_waiting_time);
+        if (bwi_idx < payloadlen) {
+          bwi = (payload[bwi_idx] & 0xF0) >> 4;
+          stpropnci_state.tx_waiting_time = (0x1 << bwi) * 100;  // in ms
+          stpropnci_state.tx_waiting_time =
+              (stpropnci_state.tx_waiting_time * 10) /
+              3;  // eSE clock may run at 30%
+          LOG_I(" APDU gate waiting time=%d", stpropnci_state.tx_waiting_time);
+        }
       }
     }
   } else {
@@ -706,7 +735,12 @@ static bool stpropnci_prop_st_cb_apdu_gate_transceive(
   uint8_t type, instruction;
 
   stpropnci_tmpbuff_reset();
-  LOG_D("0x%x 0x%x 0x%x", payload[0], payload[1], payload[2]);
+  if (payloadlen < 2) {
+    LOG_E("HCI payload too short");
+    return false;
+  }
+  LOG_D("0x%x 0x%x 0x%x", payload[0], payload[1],
+        (payloadlen > 2) ? payload[2] : 0);
 
   if ((payload[0] & 0x7F) != stpropnci_state.apdu_pipe_id) {
     LOG_E("HCI data not from APDU pipe");
@@ -726,7 +760,13 @@ static bool stpropnci_prop_st_cb_apdu_gate_transceive(
   UINT8_TO_STREAM(pp, ST_PROP_NCI_TRANSCEIVE_ADPU_GATE);
   UINT8_TO_STREAM(pp, NFC_STATUS_OK);
   if (instruction == EVT_TRANSMIT_DATA) {
-    ARRAY_TO_STREAM(pp, (payload + 2), payloadlen - 2);
+    if (payloadlen > 2) {
+      if ((size_t)(MAX_NCI_MESSAGE_LEN - (pp - buf)) < (size_t)(payloadlen - 2)) {
+        LOG_E("APDU gate response payload exceeds buffer size");
+        return false;
+      }
+      ARRAY_TO_STREAM(pp, (payload + 2), payloadlen - 2);
+    }
   }
 
   *paylen = pp - (paylen + 1);
@@ -974,14 +1014,35 @@ static bool stpropnci_prop_st_build_set_custom_polling_cmd(
     uint16_t crc = 0;
 
     while (nb_frames--) {
+      if (remaining < 3) {
+        LOG_E("ST_NCI_MSG_PROP_RF_SET_CUST_PASSIVE_POLL_FRAME too short");
+        return false;
+      }
+
+      if (*(in + 1) < 1 || *(in + 1) > 17) {
+        LOG_E("ST_NCI_MSG_PROP_RF_SET_CUST_PASSIVE_POLL_FRAME invalid length");
+        return false;
+      }
+      // pointing to lengh: length RF frame = length - waiting time byte
+      motiflen = *(in + 1) - 1;
+
+      is_crc = (*(in + 2) & 0x80) >> 7;
+
+      if (remaining < (3 + motiflen)) {
+        LOG_E("ST_NCI_MSG_PROP_RF_SET_CUST_PASSIVE_POLL_FRAME too short");
+        return false;
+      }
+
+      if ((size_t)(MAX_NCI_MESSAGE_LEN - (pp - buf)) <
+          (size_t)(3 + motiflen + ((is_crc != 0) ? 2 : 0))) {
+        LOG_E("ST_NCI_MSG_PROP_RF_SET_CUST_PASSIVE_POLL_FRAME buffer full");
+        return false;
+      }
+
       frame_type = (*in & 0x07);
 
       UINT8_TO_STREAM(pp, *in++);  // qual-type - idx 4
 
-      // pointing to lengh: length RF frame = length - waiting time byte
-      motiflen = *in - 1;
-
-      is_crc = (*(in + 1) & 0x80) >> 7;
       UINT8_TO_STREAM(pp, *in++ + ((is_crc != 0) ? 2 : 0));  // length - idx 5
       UINT8_TO_STREAM(pp, *in++);  // waiting time - idx 6
 
@@ -991,6 +1052,7 @@ static bool stpropnci_prop_st_build_set_custom_polling_cmd(
 
       ARRAY_TO_STREAM(pp, in, motiflen);
       in += motiflen;
+      remaining -= (3 + motiflen);
 
       if (is_crc != 0) {
         UINT8_TO_STREAM(pp, (uint8_t)(crc & 0xFF));
@@ -1256,11 +1318,20 @@ static bool stpropnci_prop_st_cb_get_custom_polling_rsp(
 
   stpropnci_tmpbuff_reset();
 
+  if (payloadlen < 3) {
+    LOG_E("payload too short");
+    return false;
+  }
+
   // build the response to stack
   NCI_MSG_BLD_HDR0(pp, NCI_MT_RSP, NCI_GID_PROP);
   NCI_MSG_BLD_HDR1(pp, ST_PROP_NCI_OID);
   paylen = pp++;
   UINT8_TO_STREAM(pp, ST_PROP_GET_RF_CUSTOM_POLL_FRAME);
+  if ((size_t)(MAX_NCI_MESSAGE_LEN - (pp - buf)) < (size_t)(payloadlen - 3)) {
+    LOG_E("ST_PROP_GET_RF_CUSTOM_POLL_FRAME response payload exceeds buffer size");
+    return false;
+  }
   ARRAY_TO_STREAM(pp, payload+3, payloadlen - 3);
 
   // Update the pending fields

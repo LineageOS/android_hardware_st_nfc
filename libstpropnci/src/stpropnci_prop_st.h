@@ -254,4 +254,8 @@ bool stpropnci_process_prop_st(bool inform_only, bool dir_from_upper,
 /* rsp: status + Rf frames */
 /* no NTF */
 
+#define ST_PROP_DISCARD_FW_LOGS 0x17
+/* command: on/off */
+/* response: OK */
+/* no NTF */
 #endif  // STPROPNCI_PROP_ST_H

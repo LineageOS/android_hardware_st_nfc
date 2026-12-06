@@ -187,6 +187,11 @@ int notifyPollingLoopFrames(uint8_t* p_data, uint16_t data_len,
         memcpy(ObserverNtf, NCI_ANDROID_PASSIVE_OBSERVER_HEADER, 4);
       }
 
+      if (ntf_len + tlv_len > 256) {
+        free(tlvFormatted);
+        break;
+      }
+
       PreviousObserverNtf = ObserverNtf;
 
       ObserverNtf = (uint8_t*)malloc((ntf_len + tlv_len) * sizeof(uint8_t));
@@ -200,11 +205,13 @@ int notifyPollingLoopFrames(uint8_t* p_data, uint16_t data_len,
     }
   }
   if (ObserverNtf != nullptr) {
-    if (ntf_len <= 258) {
+    if (ntf_len <= 256) {
       memcpy(bufferToSend, ObserverNtf, ntf_len);
+      free(ObserverNtf);
+      return ntf_len;
     }
     free(ObserverNtf);
-    return ntf_len;
+    return 0;
   } else {
     return 0;
   }

@@ -354,6 +354,10 @@ bool HalSendDownstreamTimer(HALHANDLE hHAL, const uint8_t* data, size_t size,
                             uint32_t duration) {
   // Send an NCI frame downstream. will
   HalInstance* inst = (HalInstance*)hHAL;
+  if (inst == nullptr) {
+    STLOG_HAL_E("HalInstance is null.");
+    return false;
+  }
 
   if ((size <= MAX_BUFFER_SIZE) && (size > 0)) {
     ThreadMessage msg;
@@ -383,6 +387,10 @@ bool HalSendDownstreamTimer(HALHANDLE hHAL, const uint8_t* data, size_t size,
 
 bool HalSendDownstreamTimer(HALHANDLE hHAL, uint32_t duration) {
   HalInstance* inst = (HalInstance*)hHAL;
+  if (inst == nullptr) {
+    STLOG_HAL_E("HalInstance is null.");
+    return false;
+  }
 
   ThreadMessage msg;
 
@@ -404,6 +412,10 @@ bool HalSendDownstreamTimer(HALHANDLE hHAL, uint32_t duration) {
 bool HalSendDownstreamStopTimer(HALHANDLE hHAL) {
   // Send an NCI frame downstream. will
   HalInstance* inst = (HalInstance*)hHAL;
+  if (inst == nullptr) {
+    STLOG_HAL_E("HalInstance is null.");
+    return false;
+  }
 
   HalStopTimer(inst);
   return 1;
@@ -417,6 +429,10 @@ bool HalSendDownstreamStopTimer(HALHANDLE hHAL) {
  */
 bool HalSendUpstream(HALHANDLE hHAL, const uint8_t* data, size_t size) {
   HalInstance* inst = (HalInstance*)hHAL;
+  if (inst == nullptr) {
+    STLOG_HAL_E("HalInstance is null.");
+    return false;
+  }
   if ((size <= MAX_BUFFER_SIZE) && (size > 0)) {
     ThreadMessage msg;
     msg.command = MSG_RX_DATA;
@@ -503,11 +519,17 @@ static uint32_t HalCalcSemWaitingTime(HalInstance* inst, struct timespec* now) {
  **************************************************************************************************/
 
 static void HalStopTimer(HalInstance* inst) {
+  if (inst == nullptr) {
+    return;
+  }
   inst->timer.active = false;
   STLOG_HAL_D("HalStopTimer \n");
 }
 
 static void HalStartTimer(HalInstance* inst, uint32_t duration) {
+  if (inst == nullptr) {
+    return;
+  }
   STLOG_HAL_D("HalStartTimer \n");
   inst->timer.startTime = HalGetTimestamp();
   inst->timer.active = true;
@@ -530,6 +552,11 @@ static bool HalEnqueueThreadMessage(HalInstance* inst, ThreadMessage* msg) {
   // Put a message to the queue
   int nextWriteSlot;
   bool result = true;
+
+  if (inst == nullptr) {
+    STLOG_HAL_E("HalInstance is null.");
+    return false;
+  }
 
   pthread_mutex_lock(&inst->hMutex);
 
@@ -569,6 +596,12 @@ static bool HalEnqueueThreadMessage(HalInstance* inst, ThreadMessage* msg) {
 static bool HalDequeueThreadMessage(HalInstance* inst, ThreadMessage* msg) {
   int nextCmdIndex;
   bool result = true;
+
+  if (inst == nullptr) {
+    STLOG_HAL_E("HalInstance is null.");
+    return false;
+  }
+
   // New data available
   pthread_mutex_lock(&inst->hMutex);
 
@@ -642,6 +675,10 @@ static HalBuffer* HalAllocBuffer(HalInstance* inst) {
  * @return Pointer of freed HAL buffer
  */
 static HalBuffer* HalFreeBuffer(HalInstance* inst, HalBuffer* b) {
+  if (inst == nullptr) {
+    return b;
+  }
+
   pthread_mutex_lock(&inst->hMutex);
 
   b->next = inst->freeBufferList;

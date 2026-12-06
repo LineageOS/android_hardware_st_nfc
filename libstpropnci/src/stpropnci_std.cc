@@ -176,7 +176,7 @@ bool stpropnci_process_std(bool inform_only, bool dir_from_upper,
           break;
 
         case NCI_MSG_CORE_CONN_CREDITS:
-          if ((payload[4] == NFC_HCI_CONN_ID) &&
+          if ((payloadlen > 4) && (payload[4] == NFC_HCI_CONN_ID) &&
               (stpropnci_state.hci_cr_cnt > 0)) {
             stpropnci_state.hci_cr_cnt--;
             // Do not send to stack
@@ -416,6 +416,10 @@ bool stpropnci_process_std(bool inform_only, bool dir_from_upper,
 
         case NCI_MSG_RF_INTF_ACTIVATED:
           if (mt == NCI_MT_NTF) {
+            if (payloadlen < 7) {
+              LOG_E("NCI_MSG_RF_INTF_ACTIVATED length too short: %d", payloadlen);
+              break;
+            }
             // Stop the field watchdog
             stpropnci_pump_watchdog_remove(WD_FIELD_ON_TOO_LONG);
             // Stop the pwr_mon watchdog
@@ -431,6 +435,15 @@ bool stpropnci_process_std(bool inform_only, bool dir_from_upper,
 
             // Check custom polling activation
             if (payload[6] == NFC_CUST_PASSIVE_POLL_MODE) {
+              if (payloadlen < 10 || payload[9] < 2 ||
+                  payload[2] < (10 + payload[9] - 2) ||
+                  payloadlen < 3 + payload[2]) {
+                LOG_E(
+                    "NCI_MSG_RF_INTF_ACTIVATED length too short for "
+                    "CUST_PASSIVE_POLL: %d",
+                    payloadlen);
+                break;
+              }
               int len_tp = payload[9] - 2;
               uint8_t rf_tech_mode = NFC_DISCOVERY_TYPE_POLL_A;
 
@@ -635,6 +648,11 @@ bool stpropnci_process_std(bool inform_only, bool dir_from_upper,
               break;
             }
             if (payload[4] == 0x11) {
+              if (payloadlen < 8 || payloadlen < 8 + payload[7]) {
+                LOG_E("NCI_MSG_RF_EE_ACTION length too short for ST custom trigger: %d",
+                      payloadlen);
+                break;
+              }
               // This is ST NFC custom trigger format with both AID and SW.
               // We generate a custom NCI NTF for extensions and
               // remap to regular AID trigger for the stack.
@@ -686,7 +704,14 @@ bool stpropnci_process_std(bool inform_only, bool dir_from_upper,
         case NCI_MSG_RF_EE_DISCOVERY_REQ:
           if (mt == NCI_MT_NTF) {
             uint8_t idx = 0;
-            if (payloadlen < 4 + payload[3] * NFC_EE_DISCOVER_ENTRY_LEN) {
+            if (payloadlen < 4) {
+              LOG_E("NCI_MSG_RF_EE_DISCOVERY_REQ length too short: %d",
+                    payloadlen);
+              break;
+            }
+            uint8_t num_entries = payload[3];
+
+            if (payloadlen < 4 + num_entries * NFC_EE_DISCOVER_ENTRY_LEN) {
               LOG_E("NCI_MSG_RF_EE_DISCOVERY_REQ length too short: %d",
                     payloadlen);
               break;
@@ -695,11 +720,12 @@ bool stpropnci_process_std(bool inform_only, bool dir_from_upper,
             memcpy(stpropnci_state.last_ee_discovery_req, payload, payloadlen);
             stpropnci_state.last_ee_discovery_req_length = payloadlen;
             // parse
-            for (int i = 0; i < payload[3]; i++) {
+            for (int i = 0; i < num_entries; i++) {
               idx = 0xFF;
               // Check if info for this NFCEE Id already stored
               for (int j = 0; j < stpropnci_state.nb_ee_info; j++) {
-                if (stpropnci_state.ee_info[j].nfcee_id == payload[6 + i * 5]) {
+                if (stpropnci_state.ee_info[j].nfcee_id ==
+                    payload[6 + i * NFC_EE_DISCOVER_ENTRY_LEN]) {
                   idx = j;
                   break;
                 }
@@ -711,31 +737,32 @@ bool stpropnci_process_std(bool inform_only, bool dir_from_upper,
                   break;
                 }
                 idx = stpropnci_state.nb_ee_info;
-                stpropnci_state.ee_info[idx].nfcee_id = payload[6 + i * 5];
+                stpropnci_state.ee_info[idx].nfcee_id =
+                    payload[6 + i * NFC_EE_DISCOVER_ENTRY_LEN];
                 stpropnci_state.nb_ee_info++;
               }
-              if (payload[7 + i * 5] == NCI_DISCOVERY_TYPE_LISTEN_A) {
-                if (payload[8 + i * 5] == ST_NCI_PROTOCOL_MIFARE) {
-                  if (payload[4 + i * 5] == NFC_EE_DISC_OP_ADD) {
+              if (payload[7 + i * NFC_EE_DISCOVER_ENTRY_LEN] == NCI_DISCOVERY_TYPE_LISTEN_A) {
+                if (payload[8 + i * NFC_EE_DISCOVER_ENTRY_LEN] == ST_NCI_PROTOCOL_MIFARE) {
+                  if (payload[4 + i * NFC_EE_DISCOVER_ENTRY_LEN] == NFC_EE_DISC_OP_ADD) {
                     stpropnci_state.ee_info[idx].la |= NFC_PROTO_T2T_MASK;
                   } else {
                     stpropnci_state.ee_info[idx].la &= ~NFC_PROTO_T2T_MASK;
                   }
-                } else if (payload[8 + i * 5] == NCI_PROTOCOL_ISO_DEP) {
-                  if (payload[4 + i * 5] == NFC_EE_DISC_OP_ADD) {
+                } else if (payload[8 + i * NFC_EE_DISCOVER_ENTRY_LEN] == NCI_PROTOCOL_ISO_DEP) {
+                  if (payload[4 + i * NFC_EE_DISCOVER_ENTRY_LEN] == NFC_EE_DISC_OP_ADD) {
                     stpropnci_state.ee_info[idx].la |= NFC_PROTO_T4T_MASK;
                   } else {
                     stpropnci_state.ee_info[idx].la &= ~NFC_PROTO_T4T_MASK;
                   }
                 }
-              } else if (payload[7 + i * 5] == NCI_DISCOVERY_TYPE_LISTEN_B) {
-                if (payload[4 + i * 5] == NFC_EE_DISC_OP_ADD) {
+              } else if (payload[7 + i * NFC_EE_DISCOVER_ENTRY_LEN] == NCI_DISCOVERY_TYPE_LISTEN_B) {
+                if (payload[4 + i * NFC_EE_DISCOVER_ENTRY_LEN] == NFC_EE_DISC_OP_ADD) {
                   stpropnci_state.ee_info[idx].lb |= NFC_PROTO_T4T_MASK;
                 } else {
                   stpropnci_state.ee_info[idx].lb &= ~NFC_PROTO_T4T_MASK;
                 }
-              } else if (payload[7 + i * 5] == NCI_DISCOVERY_TYPE_LISTEN_F) {
-                if (payload[4 + i * 5] == NFC_EE_DISC_OP_ADD) {
+              } else if (payload[7 + i * NFC_EE_DISCOVER_ENTRY_LEN] == NCI_DISCOVERY_TYPE_LISTEN_F) {
+                if (payload[4 + i * NFC_EE_DISCOVER_ENTRY_LEN] == NFC_EE_DISC_OP_ADD) {
                   stpropnci_state.ee_info[idx].lf |= NFC_PROTO_T3T_MASK;
                 } else {
                   stpropnci_state.ee_info[idx].lf &= ~NFC_PROTO_T3T_MASK;
@@ -769,8 +796,8 @@ bool stpropnci_process_std(bool inform_only, bool dir_from_upper,
           }
         break;
         case NCI_MSG_NFCEE_MODE_SET:
-          if (mt == NCI_MT_CMD) {
-            if (payloadlen < 2) {
+          if (mt == NCI_MT_CMD && dir_from_upper) {
+            if (payloadlen < 5) {
               LOG_E("NFCEE_MODE_SET_CMD length too short: %d", payloadlen);
               break;
             }
@@ -781,6 +808,10 @@ bool stpropnci_process_std(bool inform_only, bool dir_from_upper,
             }
             stpropnci_state.waiting_nfcee_id = payload[3];
           } else if (mt == NCI_MT_NTF) {
+            if (payloadlen < 4) {
+              LOG_E("NFCEE_MODE_SET_NTF length too short: %d", payloadlen);
+              break;
+            }
             if (payload[3] == 0x00) {
               LOG_I("NFCEE_MODE_SET_NTF: status=0x%x", payload[3]);
               // activation
@@ -888,6 +919,10 @@ static void stpropnci_process_core_reset_ntf(const uint8_t *payload,
     LOG_E("CORE_RESET_NTF ignored, not ST: %02hhx", manuf_id);
     return;
   }
+
+  (void)pthread_mutex_lock(&stpropnci_state.pumpstate.pump_mtx);
+  stpropnci_state.pumpstate.dup_rsp_count = 0;
+  (void)pthread_mutex_unlock(&stpropnci_state.pumpstate.pump_mtx);
 
   switch (trigger) {
     case 0x00:

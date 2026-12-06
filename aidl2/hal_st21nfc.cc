@@ -353,6 +353,10 @@ int StNfc_hal_core_initialized() {
   STLOG_HAL_D("HAL st21nfc: %s", __func__);
 
   (void)pthread_mutex_lock(&hal_mtx);
+  if (hal_is_closed) {
+    (void)pthread_mutex_unlock(&hal_mtx);
+    return 1;
+  }
   hal_wrapper_send_config();
   (void)pthread_mutex_unlock(&hal_mtx);
 
@@ -376,17 +380,19 @@ int StNfc_hal_close(int nfc_mode_value) {
     (void)pthread_mutex_unlock(&hal_mtx);
     return 1;
   }
-  if (hal_wrapper_close(1, nfc_mode_value) == -1) {
-    hal_is_closed = 1;
-    (void)pthread_mutex_unlock(&hal_mtx);
-    return 1;
-  }
+  int close_status = hal_wrapper_close(1, nfc_mode_value);
   hal_is_closed = 1;
+  dev.hHAL = nullptr;
   (void)pthread_mutex_unlock(&hal_mtx);
 
   deInitializeHalLog();
 
-  if (async_callback_thread_end() != 0) {
+  int thread_end_status = async_callback_thread_end();
+
+  if (close_status == -1) {
+    return 1;
+  }
+  if (thread_end_status != 0) {
     STLOG_HAL_E("HAL st21nfc: %s async_callback_thread_end failed", __func__);
     return -1;  // We are doomed, stop it here, NOW !
   }

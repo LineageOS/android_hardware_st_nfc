@@ -267,6 +267,9 @@ extern struct stpropnci_state {
   bool nfc_recovery;
   uint8_t nfc_recovery_hint;
 
+
+  // Do not forward FW logs to stack
+  bool discard_fw_logs;
   /*****************************
        Internal lib configs
   *****************************/
@@ -289,6 +292,9 @@ extern struct stpropnci_state {
     watchdog_t toWatch;
     watchdog_t wdPool;
     bool mustExit;
+    uint8_t dup_rsp_gid;
+    uint8_t dup_rsp_oid;
+    int dup_rsp_count;
   } pumpstate;
 
   // Management of the submodules callbacks.
